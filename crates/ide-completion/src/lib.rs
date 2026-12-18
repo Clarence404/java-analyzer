@@ -246,6 +246,15 @@ pub fn completions(
     }
 
     let mut items = acc.items;
+    if matches!(
+        ctx.kind,
+        ContextKind::Dot {
+            method_ref: true,
+            ..
+        } | ContextKind::TypeMethodRef { .. }
+    ) {
+        merge_overloads(&mut items);
+    }
     // 类型位置上，类型按它在本文件里被写成类型的次数排序（只当静态调用限定符用的类，
     // 比如 `Math.max(...)` 里的 `Math`，在声明的类型位置上很少出现）
     let type_usage = match &ctx.kind {
@@ -269,6 +278,36 @@ pub fn completions(
     CompletionList {
         items,
         is_incomplete: truncated || prefix_dependent,
+    }
+}
+
+/// 方法引用只写方法名，重载由目标类型挑：同名的方法只留一条（分数最高的那个重载，
+/// 它的文档和返回类型），不列形参表。
+fn merge_overloads(items: &mut Vec<CompletionItem>) {
+    let is_method =
+        |item: &CompletionItem| item.kind == CompletionItemKind::Symbol(SymbolKind::Method);
+    let mut best: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
+    let mut overloads: rustc_hash::FxHashMap<String, usize> = rustc_hash::FxHashMap::default();
+    for (idx, item) in items.iter().enumerate() {
+        if !is_method(item) {
+            continue;
+        }
+        *overloads.entry(item.label.clone()).or_default() += 1;
+        let slot = best.entry(item.label.clone()).or_insert(idx);
+        if item.score > items[*slot].score {
+            *slot = idx;
+        }
+    }
+    let mut idx = 0;
+    items.retain(|item| {
+        let keep = !is_method(item) || best.get(&item.label) == Some(&idx);
+        idx += 1;
+        keep
+    });
+    for item in items.iter_mut().filter(|item| is_method(item)) {
+        if overloads.get(&item.label).is_some_and(|n| *n > 1) {
+            item.label_detail = None;
+        }
     }
 }
 
