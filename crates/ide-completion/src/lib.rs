@@ -23,7 +23,7 @@ use syntax::TextSize;
 
 use crate::{
     context::{CompletionContext, ContextKind, TypeLocation},
-    item::Completions,
+    item::{score, Completions},
 };
 
 pub use crate::item::{CompletionItem, CompletionItemKind, CompletionResolve};
@@ -166,13 +166,22 @@ pub fn completions(
             switch_scrutinee,
         } => {
             prefix_dependent = true;
+            // 枚举的 `case` 标签只能写常量（Java 21 起还能写 `case null`）
+            if let Some(scrutinee) = switch_scrutinee {
+                if completions::enum_case_constants(&mut acc, &ctx, scrutinee) {
+                    if !ctx.level_below(21) {
+                        acc.add_keyword(&ctx, "null");
+                    }
+                    return finish(&ctx, acc.items, config, true);
+                }
+            }
             if switch_scrutinee.is_none() {
                 smart::lambda_for_expected(&mut acc, &ctx);
                 smart::anonymous_for_expected(&mut acc, &ctx);
                 smart::constants_of_expected(&mut acc, &ctx);
                 smart::class_literals_of_expected(&mut acc, &ctx);
             }
-            let scope = completions::complete_expr(&mut acc, &ctx, switch_scrutinee.as_ref());
+            let scope = completions::complete_expr(&mut acc, &ctx);
             if switch_scrutinee.is_none() {
                 chain::chain_expr(&mut acc, &ctx, &scope);
             }
@@ -193,7 +202,7 @@ pub fn completions(
                 prefix_dependent = true;
                 smart::constants_of_expected(&mut acc, &ctx);
                 smart::class_literals_of_expected(&mut acc, &ctx);
-                completions::complete_expr(&mut acc, &ctx, None);
+                completions::complete_expr(&mut acc, &ctx);
                 extras::expr_keywords(&mut acc, &ctx, false);
             }
         }
@@ -245,7 +254,21 @@ pub fn completions(
         acc.add_keyword(&ctx, "instanceof");
     }
 
-    let mut items = acc.items;
+    if ctx.annotation_value {
+        smart::annotation_value_extras(&mut acc, &ctx);
+        retain_annotation_values(&ctx, &mut acc.items);
+    }
+
+    finish(&ctx, acc.items, config, prefix_dependent)
+}
+
+/// 按相关度排序并截断。
+fn finish(
+    ctx: &CompletionContext<'_>,
+    mut items: Vec<CompletionItem>,
+    config: &CompletionConfig,
+    prefix_dependent: bool,
+) -> CompletionList {
     if matches!(
         ctx.kind,
         ContextKind::Dot {
@@ -262,7 +285,7 @@ pub fn completions(
             qualifier,
             location,
         } if qualifier.is_empty() && *location != TypeLocation::Annotation => {
-            Some(type_position_usage(&ctx))
+            Some(type_position_usage(ctx))
         }
         _ => None,
     };
@@ -278,6 +301,57 @@ pub fn completions(
     CompletionList {
         items,
         is_incomplete: truncated || prefix_dependent,
+    }
+}
+
+/// 注解元素的值只能是常量表达式、类字面量、枚举常量、注解或它们的数组（JLS 9.7.1）：
+/// 去掉方法调用、局部变量、非常量字段、`this` / `new` / `null` 这类关键字和代码模板；
+/// 保留类型（`Foo.CONST`、`Foo.class` 要从它写起）。boolean 元素的 `true` / `false` 排到前面。
+fn retain_annotation_values(ctx: &CompletionContext<'_>, items: &mut Vec<CompletionItem>) {
+    let db = ctx.db;
+    let boolean = ctx.expected_ty.as_ref().is_some_and(|ty| {
+        *ty == hir::Ty::Primitive(hir::PrimitiveType::Boolean)
+            || ty.unboxed(db) == Some(hir::PrimitiveType::Boolean)
+    });
+    items.retain_mut(|item| match item.kind {
+        CompletionItemKind::Keyword => match item.label.as_str() {
+            "true" | "false" => {
+                if boolean {
+                    // 元素名（`@Tx(|)` 第一个参数）仍在最前
+                    item.score = item.score.max(score::ANNOTATION_ELEMENT - 5);
+                }
+                true
+            }
+            // `Foo.class`
+            "class" => matches!(ctx.kind, ContextKind::Dot { .. }),
+            _ => false,
+        },
+        CompletionItemKind::Snippet => false,
+        CompletionItemKind::Symbol(kind) => match kind {
+            SymbolKind::Local | SymbolKind::Param | SymbolKind::TypeParam => false,
+            // 元素名本身也是方法，但没有解析数据（`complete_annotation_arg`）
+            SymbolKind::Method | SymbolKind::Constructor => item.resolve.is_none(),
+            SymbolKind::Field => match &item.resolve {
+                Some(CompletionResolve::Field { class, idx }) => hir::class_by_key(db, class)
+                    .is_some_and(|class| is_constant_field(db, hir::FieldId { class, idx: *idx })),
+                _ => true,
+            },
+            _ => true,
+        },
+    });
+}
+
+/// 能出现在常量表达式里的字段：`static final` 的基本类型或 `String`。
+fn is_constant_field(db: &dyn Db, field: hir::FieldId) -> bool {
+    let Some(flags) = hir::field_flags(db, field) else {
+        return false;
+    };
+    if !flags.is_static() || !flags.is_final() {
+        return false;
+    }
+    match hir::field_ty(db, field) {
+        hir::Ty::Primitive(_) => true,
+        ty => ty == hir::Ty::well_known(db, "java/lang/String"),
     }
 }
 

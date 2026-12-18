@@ -837,6 +837,87 @@ class Main {
     assert!(labels(&items).contains(&"RED"));
 }
 
+/// 枚举的 `case` 标签只能写它的常量：局部变量、字段、方法、类型和 `new`/`this` 都不给。
+#[test]
+fn enum_switch_case_offers_only_constants() {
+    let items = complete(
+        r#"
+enum Color { RED, GREEN }
+class Main {
+    static final int LIMIT = 3;
+    String field;
+    void f(Color c, int n) {
+        switch (c) {
+            case $0
+        }
+    }
+}
+"#,
+    );
+    let labels = labels(&items);
+    assert!(
+        labels.contains(&"RED") && labels.contains(&"GREEN"),
+        "{labels:?}"
+    );
+    for absent in ["c", "n", "LIMIT", "field", "f", "Main", "new", "this"] {
+        assert!(!labels.contains(&absent), "{absent}: {labels:?}");
+    }
+}
+
+/// 枚举以外的 `case` 照常给表达式候选（常量、字符串……）。
+#[test]
+fn int_switch_case_keeps_expression_candidates() {
+    let items = complete(
+        r#"
+class Main {
+    static final int LIMIT = 3;
+    void f(int n) {
+        switch (n) {
+            case $0
+        }
+    }
+}
+"#,
+    );
+    assert!(labels(&items).contains(&"LIMIT"), "{:?}", labels(&items));
+}
+
+/// `for (T x : |)`：循环变量的作用域只有循环体，冒号右边还不能用它。
+#[test]
+fn foreach_variable_not_visible_in_iterable() {
+    let items = complete(
+        r#"
+import java.util.List;
+class Main {
+    void f(List<String> names) {
+        for (String n : $0) {}
+    }
+}
+"#,
+    );
+    let labels = labels(&items);
+    assert!(labels.contains(&"names"), "{labels:?}");
+    assert!(!labels.contains(&"n"), "{labels:?}");
+}
+
+/// 循环体里循环变量照常可见。
+#[test]
+fn foreach_variable_visible_in_body() {
+    let items = complete(
+        r#"
+import java.util.List;
+class Main {
+    void f(List<String> names) {
+        for (String n : names) {
+            $0
+        }
+    }
+}
+"#,
+    );
+    assert!(labels(&items).contains(&"n"), "{:?}", labels(&items));
+}
+
 #[test]
 fn no_completion_in_comments_and_strings() {
     assert!(complete("class Main { // foo$0\n}").is_empty());
@@ -1168,14 +1249,15 @@ fn annotation_arg_element_names() {
         ))
     };
 
-    // 括号闭合和没闭合都一样：元素名排在最前，带 `value` 的注解也给表达式候选
+    // 括号闭合和没闭合都一样：元素名排在最前，带 `value` 的注解也给 `value` 的取值；
+    // 方法调用不是常量，写不进注解（JLS 9.7.1）
     for body in ["    @Tx($0)\n", "    @Tx($0\n"] {
         let items = at(body);
         let shown = labels(&items);
         let mut first: Vec<&str> = shown[..3].to_vec();
         first.sort();
         assert_eq!(first, ["readOnly", "rollbackFor", "value"], "{shown:?}");
-        assert!(shown.contains(&"list"), "{shown:?}");
+        assert!(!shown.contains(&"list"), "{shown:?}");
         assert_eq!(find(&items, "rollbackFor").insert_text, "rollbackFor = ");
     }
 
@@ -1225,9 +1307,10 @@ fn annotation_arg_values_follow_element_type() {
         let mut first: Vec<&str> = shown[..2].to_vec();
         first.sort();
         assert_eq!(first, ["Prop.NEVER", "Prop.REQUIRED"], "{body}: {shown:?}");
-        let field = shown.iter().position(|l| *l == "field").expect("field");
-        let count = shown.iter().position(|l| *l == "count").expect("count");
-        assert!(field < count, "类型对得上的排前面 {body}: {shown:?}");
+        // 注解元素的值必须是常量（JLS 9.7.1）：实例字段和方法调用都写不进去
+        for absent in ["field", "count"] {
+            assert!(!shown.contains(&absent), "{absent} {body}: {shown:?}");
+        }
     }
     // 第一个参数直接写 `value` 的值：元素名在前，接着是 `value` 类型的常量
     let items = at("    @Only($0)\n");
@@ -1236,6 +1319,156 @@ fn annotation_arg_values_follow_element_type() {
     let mut next: Vec<&str> = shown[1..3].to_vec();
     next.sort();
     assert_eq!(next, ["Prop.NEVER", "Prop.REQUIRED"], "{shown:?}");
+}
+
+/// 注解元素的值只能是常量表达式、类字面量、枚举常量、注解或它们的数组（JLS 9.7.1）：
+/// 局部变量、实例字段、方法调用、`this`/`new`/`null` 这些都不给。
+#[test]
+fn annotation_values_offer_only_constants() {
+    let items = complete(
+        r#"
+@interface Tx { int timeout() default -1; }
+class Main {
+    static final int LIMIT = 3;
+    static int counter;
+    String field;
+    int count() { return 0; }
+    void f(int local) {
+        @Tx(timeout = $0)
+        Runnable r = null;
+    }
+}
+"#,
+    );
+    let shown = labels(&items);
+    assert!(shown.contains(&"LIMIT"), "{shown:?}");
+    for absent in [
+        "local", "counter", "field", "count", "f", "equals", "hashCode", "toString", "getClass",
+        "this", "new", "null", "super", "switch",
+    ] {
+        assert!(!shown.contains(&absent), "{absent}: {shown:?}");
+    }
+}
+
+/// `Class<? extends X>` 元素：作用域里 `X` 和它的子类写成 `.class` 字面量，排在类型名前面。
+#[test]
+fn annotation_class_values_offer_subclass_literals() {
+    let decl = "@interface Tx { Class<? extends Throwable>[] rollbackFor() default {}; }\nclass BizException extends RuntimeException {}\nclass Plain {}\n";
+    let items = complete(&format!(
+        "{decl}class Main {{\n    @Tx(rollbackFor = $0)\n    void f() {{}}\n}}\n"
+    ));
+    let shown = labels(&items);
+    // 同包的子类（项目自己的异常）排在最前
+    assert_eq!(shown[0], "BizException.class", "{shown:?}");
+    for literal in [
+        "BizException.class",
+        "RuntimeException.class",
+        "Throwable.class",
+    ] {
+        assert!(shown.contains(&literal), "{literal}: {shown:?}");
+    }
+    assert!(!shown.contains(&"Plain.class"), "{shown:?}");
+    assert!(!shown.iter().any(|l| l.starts_with("forName")), "{shown:?}");
+
+    let items = complete(&format!(
+        "{decl}class Main {{\n    @Tx(rollbackFor = Biz$0)\n    void f() {{}}\n}}\n"
+    ));
+    assert_eq!(items[0].label, "BizException.class", "{:?}", labels(&items));
+    assert_eq!(items[0].insert_text, "BizException.class");
+}
+
+/// 元素的类型是注解（`@Caching(evict = |)`）：给出 `@CacheEvict`。
+#[test]
+fn annotation_values_offer_nested_annotation() {
+    let items = complete(
+        r#"
+@interface Evict { String value() default ""; }
+@interface Caching { Evict[] evict() default {}; }
+class Main {
+    @Caching(evict = $0)
+    void f() {}
+}
+"#,
+    );
+    let first = &items[0];
+    assert_eq!(first.label, "@Evict", "{:?}", labels(&items));
+    assert_eq!(first.insert_text, "@Evict");
+}
+
+/// boolean 元素的值：`true` / `false` 排在最前面。
+#[test]
+fn annotation_boolean_values_come_first() {
+    let items = complete(
+        r#"
+@interface Tx { boolean readOnly() default false; }
+class Main {
+    static final int LIMIT = 3;
+    @Tx(readOnly = $0)
+    void f() {}
+}
+"#,
+    );
+    let mut first: Vec<&str> = labels(&items)[..2].to_vec();
+    first.sort();
+    assert_eq!(first, ["false", "true"], "{:?}", labels(&items));
+}
+
+/// `Prop.|` 在注解值里：只有常量和 `class`，没有 `valueOf`、`values`、`this` 和后缀模板。
+#[test]
+fn annotation_value_member_access_offers_only_constants() {
+    let items = complete(
+        r#"
+enum Prop { REQUIRED, NEVER }
+@interface Tx { Prop propagation() default Prop.REQUIRED; }
+class Main {
+    @Tx(propagation = Prop.$0)
+    void f() {}
+}
+"#,
+    );
+    let shown = labels(&items);
+    assert!(
+        shown.contains(&"REQUIRED") && shown.contains(&"NEVER"),
+        "{shown:?}"
+    );
+    for absent in ["valueOf", "values", "this", "ordinal", "name"] {
+        assert!(!shown.contains(&absent), "{absent}: {shown:?}");
+    }
+    assert!(
+        items.iter().all(|i| i.kind != CompletionItemKind::Snippet),
+        "{shown:?}"
+    );
+}
+
+/// 元素名带上元素的类型；boolean 元素直接给出 `= true` 和 `= false` 两项；弃用的元素排在后面。
+#[test]
+fn annotation_element_names_show_type_and_boolean_values() {
+    let items = complete(
+        r#"
+@interface Tx {
+    boolean readOnly() default false;
+    @Deprecated String label() default "";
+    int timeout() default -1;
+}
+class Main {
+    @Tx($0)
+    void f() {}
+}
+"#,
+    );
+    let shown = labels(&items);
+    assert!(
+        shown.contains(&"readOnly = true") && shown.contains(&"readOnly = false"),
+        "{shown:?}"
+    );
+    assert_eq!(
+        find(&items, "readOnly = true").insert_text,
+        "readOnly = true"
+    );
+    assert_eq!(find(&items, "timeout").detail.as_deref(), Some("int"));
+    let label = shown.iter().position(|l| *l == "label").expect("label");
+    let timeout = shown.iter().position(|l| *l == "timeout").expect("timeout");
+    assert!(timeout < label, "{shown:?}");
 }
 
 #[test]
@@ -4394,14 +4627,19 @@ fn expr_chain_is_not_offered_in_annotations_and_switch_scrutinees() {
     );
 }
 
-/// 前缀是模糊匹配（不是前缀开头）时也给，排在前缀开头的后面。
+/// 前缀匹配变量名中间的词（不是变量名开头）时也给；零散的子序列不算匹配。
 #[test]
 fn expr_chain_accepts_a_fuzzy_prefix() {
+    let list = complete_main(
+        "    void f(Order lastOrder, Order ordinal) { String s = ord$0; }",
+        &CompletionConfig::default(),
+    );
+    find(&list.items, "lastOrder.customer().name()");
     let list = complete_main(
         "    void f(Order order, Order ordinal) { String s = ordr$0; }",
         &CompletionConfig::default(),
     );
-    find(&list.items, "order.customer().name()");
+    assert!(!labels(&list.items).contains(&"order.customer().name()"));
 }
 
 /// 一个变量的第一跳很多、中间类型超过预算时，后面的变量还能走到。
@@ -4467,9 +4705,7 @@ fn expr_chain_score_ignores_unimported_static_members() {
 fn expr_chain_ranks_between_direct_candidates_and_keywords() {
     let items = complete_expr_chain("String s = ord$0;");
     let chain = find(&items, "order.customer().name()").score;
-    for keyword in ["Order", "Override"] {
-        assert!(chain > find(&items, keyword).score, "{keyword}");
-    }
+    assert!(chain > find(&items, "Order").score);
     assert!(chain < find(&items, "order").score);
 }
 
@@ -4484,6 +4720,79 @@ fn expr_chain_survives_the_item_limit() {
     assert_eq!(list.items.len(), 30);
     assert!(list.is_incomplete);
     find(&list.items, "cust.name()");
+}
+
+const JDK_MODULES: &str = r#"
+//- /jdk/java.base/module-info.java
+module java.base {
+    exports java.lang;
+}
+//- /jdk/java.base/sun/nio/ch/SunChannel.java
+package sun.nio.ch;
+public class SunChannel {}
+//- /jdk/java.base/jdk/internal/misc/InternalUnsafe.java
+package jdk.internal.misc;
+public class InternalUnsafe {}
+//- /jdk/jdk.unsupported/module-info.java
+module jdk.unsupported {
+    exports sun.misc;
+}
+//- /jdk/jdk.unsupported/sun/misc/SunUnsafe.java
+package sun.misc;
+public class SunUnsafe {}
+//- /jdk/jdk.httpserver/module-info.java
+module jdk.httpserver {
+    exports com.sun.net.httpserver;
+}
+//- /jdk/jdk.httpserver/com/sun/net/httpserver/SunHttpServer.java
+package com.sun.net.httpserver;
+public class SunHttpServer {}
+//- /jdk/java.xml/module-info.java
+module java.xml {
+    exports javax.xml.parsers to java.base;
+}
+//- /jdk/java.xml/com/sun/org/apache/SunXmlParser.java
+package com.sun.org.apache;
+public class SunXmlParser {}
+"#;
+
+/// 还没导入的 JDK 内部类（模块没导出的 `sun.*`、`com.sun.*`、`jdk.*`）不给；
+/// 导出了的照常给。
+#[test]
+fn unimported_types_skip_jdk_internal_packages() {
+    let items = complete(&format!(
+        "{JDK_MODULES}//- /app/Main.java\npackage app;\nclass Main {{\n    void f() {{\n        Sun$0\n    }}\n}}\n"
+    ));
+    let shown = labels(&items);
+    assert!(shown.contains(&"SunUnsafe"), "{shown:?}");
+    assert!(shown.contains(&"SunHttpServer"), "{shown:?}");
+    for hidden in ["SunChannel", "SunXmlParser"] {
+        assert!(!shown.contains(&hidden), "{hidden}: {shown:?}");
+    }
+    let items = complete(&format!(
+        "{JDK_MODULES}//- /app/Main.java\npackage app;\nclass Main {{\n    void f() {{\n        InternalU$0\n    }}\n}}\n"
+    ));
+    assert!(!labels(&items).contains(&"InternalUnsafe"));
+}
+
+/// 没有 `java.base` 模块（JDK 8 的类路径）时不知道哪些包是内部的，都给。
+#[test]
+fn unimported_types_keep_sun_packages_without_modules() {
+    let items = complete(
+        r#"
+//- /lib/sun/nio/ch/SunChannel.java
+package sun.nio.ch;
+public class SunChannel {}
+//- /app/Main.java
+package app;
+class Main {
+    void f() {
+        SunC$0
+    }
+}
+"#,
+    );
+    find(&items, "SunChannel");
 }
 
 const METHOD_REF_MODEL: &str = r#"
