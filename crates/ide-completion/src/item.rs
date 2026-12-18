@@ -15,7 +15,7 @@ use syntax::TextRange;
 use crate::context::{CompletionContext, ContextKind, Following, SupertypeKind, TypeLocation};
 
 /// 补全位置所在文件的包名（斜杠形式，默认包为空串）。
-fn file_package(ctx: &CompletionContext<'_>) -> String {
+pub(crate) fn file_package(ctx: &CompletionContext<'_>) -> String {
     <syntax::ast::CompilationUnit as syntax::ast::AstNode>::cast(ctx.original_root.clone())
         .and_then(|cu| cu.package())
         .and_then(|p| p.name())
@@ -29,6 +29,38 @@ fn outermost(db: &dyn hir::Db, class: ClassId) -> SmolStr {
         Some((outer, _)) => SmolStr::new(outer),
         None => name,
     }
+}
+
+/// 类在 JDK 的内部包里：包名是 `sun.`、`com.sun.`、`jdk.` 开头，而且没有哪个模块无条件
+/// 导出它（`jdk.unsupported` 导出的 `sun.misc`、`jdk.httpserver` 导出的
+/// `com.sun.net.httpserver`、`jdk.jfr` 这些照常给）。
+fn jdk_internal(ctx: &CompletionContext<'_>, class: ClassId) -> bool {
+    let name = class.binary_name(ctx.db);
+    let Some((package, _)) = name.rsplit_once('/') else {
+        return false;
+    };
+    if !["sun/", "com/sun/", "jdk/"]
+        .iter()
+        .any(|p| package.starts_with(p))
+    {
+        return false;
+    }
+    let exported = ctx.exported_packages.get_or_init(|| {
+        let graph = hir::module_graph(ctx.db);
+        graph.get("java.base")?;
+        Some(
+            graph
+                .iter()
+                .filter(|module| !module.automatic)
+                .flat_map(|module| module.exports.iter())
+                .filter(|(_, targets)| targets.is_empty())
+                .map(|(package, _)| SmolStr::new(package.replace('.', "/")))
+                .collect(),
+        )
+    });
+    exported
+        .as_ref()
+        .is_some_and(|exported| !exported.contains(package))
 }
 
 /// 类在补全位置能不能访问（JLS 6.6.1）：它自己和它的每一层外层类都要能访问。
@@ -255,6 +287,8 @@ pub(crate) struct Completions {
     seen_classes: FxHashSet<ClassId>,
     /// 链式候选被截断：前缀变长后会有别的链冒出来，客户端要重新请求
     pub(crate) chains_capped: bool,
+    /// 正在给 `Type::` 补方法引用：实例方法的第一个参数是接收者（JLS 15.13.1）
+    pub(crate) type_method_ref: bool,
 }
 
 impl Completions {
@@ -505,6 +539,12 @@ impl Completions {
             }
             _ => 0,
         };
+        // 方法引用：有一个重载能当作目标函数式接口的实现时排在前面
+        let fits_target = if name_only {
+            crate::smart::method_ref_fit(ctx, method, m.flags.is_static(), self.type_method_ref)
+        } else {
+            0
+        };
         let mut item = Self::base(
             ctx,
             m.name.as_str(),
@@ -512,6 +552,7 @@ impl Completions {
             base_score
                 + bonus
                 + arity
+                + fits_target
                 + if name_only {
                     0
                 } else {
@@ -565,6 +606,10 @@ impl Completions {
             return;
         }
         if !hir::is_preferred_from(ctx.db, ctx.file, class) || !class_accessible(ctx, class) {
+            return;
+        }
+        // 还没导入的 JDK 内部类（`sun.*`、`com.sun.*`、`jdk.*` 里模块没导出的包）用不了
+        if import && jdk_internal(ctx, class) {
             return;
         }
         // 非静态成员类不能直接 `new`：光标处没有它的外层类实例时，插入 `Inner()` 编不过

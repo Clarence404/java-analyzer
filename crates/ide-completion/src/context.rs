@@ -217,6 +217,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) original_root: SyntaxNode,
     /// 可见性检查共用的包名，不随候选类型改变。
     pub(crate) package: std::cell::OnceCell<String>,
+    /// JDK 模块无条件导出的包（`/` 分隔）；类路径上没有 `java.base` 模块（JDK 8 及以前）时是 `None`
+    pub(crate) exported_packages: std::cell::OnceCell<Option<rustc_hash::FxHashSet<SmolStr>>>,
     /// 由内到外的各层类，按请求缓存：类型位置的每个候选都会用到。
     enclosing_classes: std::cell::OnceCell<Vec<ClassId>>,
     /// 光标前已经输入的标识符部分
@@ -233,6 +235,8 @@ pub(crate) struct CompletionContext<'a> {
     /// 实参位置上重载方法 / 构造器各自在这个位置的形参类型（按已写的实参和个数筛过、去重）；
     /// 只有调用有多个候选时才有值，此时 `expected_ty` 只是其中之一的猜测
     pub(crate) overload_expected_tys: Vec<Ty>,
+    /// 光标在方法引用 `x::|` 里时，这个方法引用可能的目标函数式接口（调用有多个重载时可能有几个）
+    pub(crate) method_ref_targets: Vec<Ty>,
     pub(crate) in_static_context: bool,
     /// `new` 前面已经写了创建外层实例的表达式（`outer.new Inner()`）
     pub(crate) new_qualifier: bool,
@@ -252,6 +256,9 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) initializer_class: Option<ClassId>,
     /// 改写已有注解 `@Foo|(a = 1)` 的名字时，参数里用到的元素名
     pub(crate) annotation_elements: Option<Vec<SmolStr>>,
+    /// 光标在注解元素的值里（`@Foo(name = |)`、`@Foo(|)`、`@Foo(x = {A, |})`、`@Foo(x = Bar.|)`）：
+    /// 这里只能写常量、类字面量、枚举常量和注解（JLS 9.7.1）
+    pub(crate) annotation_value: bool,
     /// `@Foo|` 所在的位置（被注解的是什么），用来按 `@Target` 筛选注解
     pub(crate) annotation_site: Option<AnnotationSite>,
     /// 类体里单独一个注解 `@Over|`（后面还没有声明）时 `@` 的位置：覆写 / getter / setter 的整段代码
@@ -451,6 +458,7 @@ impl<'a> CompletionContext<'a> {
             offset,
             original_root,
             package: std::cell::OnceCell::new(),
+            exported_packages: std::cell::OnceCell::new(),
             enclosing_classes: std::cell::OnceCell::new(),
             prefix,
             source_range,
@@ -464,6 +472,7 @@ impl<'a> CompletionContext<'a> {
             body,
             expected_ty: None,
             overload_expected_tys: Vec::new(),
+            method_ref_targets: Vec::new(),
             in_static_context,
             new_qualifier: false,
             followed_by_paren,
@@ -474,6 +483,7 @@ impl<'a> CompletionContext<'a> {
             declared_name: None,
             initializer_class: None,
             annotation_elements: None,
+            annotation_value: false,
             annotation_site: None,
             member_annotation: None,
             lambda_params: Vec::new(),
@@ -550,6 +560,7 @@ impl<'a> CompletionContext<'a> {
             ctx.kind = ContextKind::DeclHeader { keywords };
             return Some(ctx);
         }
+        ctx.annotation_value = in_annotation_value(&fake_token);
         ctx.kind = ctx.classify(&fake_token)?;
         Some(ctx)
     }
@@ -702,6 +713,11 @@ impl<'a> CompletionContext<'a> {
             }
             SyntaxKind::METHOD_REF => {
                 let method_ref = ast::MethodRef::cast(parent.clone())?;
+                self.method_ref_targets = self
+                    .expected_type_of(&parent)
+                    .into_iter()
+                    .chain(self.overloaded_arg_tys(&parent))
+                    .collect();
                 if let Some(receiver) = method_ref.receiver_expr() {
                     Some(self.dot_context(&parent, receiver, true))
                 } else {
@@ -1816,6 +1832,28 @@ fn decl_header_keywords(root: &SyntaxNode, start: TextSize) -> Option<Vec<&'stat
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// 光标是否在注解参数的值里，而不是参数名上（`@Foo(na|me = 1)`）。值里套着的注解
+/// （`@Caching(evict = @Evict(|))`）按最里层的参数算。
+fn in_annotation_value(token: &SyntaxToken) -> bool {
+    let Some(arg) = token
+        .parent_ancestors()
+        .take_while(|n| {
+            !matches!(
+                n.kind(),
+                SyntaxKind::BLOCK | SyntaxKind::CLASS_BODY | SyntaxKind::LAMBDA_EXPR
+            )
+        })
+        .find_map(ast::AnnotationArg::cast)
+    else {
+        return false;
+    };
+    !arg.name_ref().is_some_and(|name| {
+        name.syntax()
+            .text_range()
+            .contains_range(token.text_range())
+    })
 }
 
 /// 类体里单独写的一个注解（`class A { @Over| }`，后面还没有声明，解析成 `ERROR` 里的修饰符表）：

@@ -158,6 +158,7 @@ fn static_members(
         method_ref,
     );
     if method_ref {
+        acc.type_method_ref = true;
         // `Foo::bar` 也可以引用实例方法
         members_of(
             acc,
@@ -395,6 +396,7 @@ pub(crate) fn complete_type_method_ref(
     ty: &ast::Type,
 ) {
     let ty = ctx.sema.resolve_type(ctx.file, ty);
+    acc.type_method_ref = true;
     match &ty {
         Ty::Array(_) => {}
         _ => members_of(acc, ctx, &ty, MemberFilter::Instance, true, true),
@@ -434,11 +436,20 @@ fn local_in_scope(root: &SyntaxNode, local: &LocalData, offset: TextSize) -> boo
             None => return false,
         },
     };
-    name_node
+    let Some(scope) = name_node
         .ancestors()
         .skip(1)
         .find(|n| SCOPE_KINDS.contains(&n.kind()))
-        .is_some_and(|scope| scope.text_range().contains_inclusive(offset))
+    else {
+        return false;
+    };
+    // `for (T x : expr) body`：`x` 的作用域只有循环体，`expr` 里还不能用它
+    if let Some(foreach) = ast::ForeachStmt::cast(scope.clone()) {
+        return foreach
+            .body()
+            .is_some_and(|body| body.syntax().text_range().contains_inclusive(offset));
+    }
+    scope.text_range().contains_inclusive(offset)
 }
 
 /// 光标处可见的局部符号；内层的同名声明遮蔽外层的。
@@ -1040,31 +1051,37 @@ pub(crate) struct ExprScope {
     pub(crate) floor: i32,
 }
 
-/// 表达式 / 语句开头：局部符号、当前类及外层类的成员、静态 import、类型。
-pub(crate) fn complete_expr(
+/// 枚举的 `case` 标签：只能写它的常量。不是枚举时返回 `false`，由调用方照常给表达式候选。
+pub(crate) fn enum_case_constants(
     acc: &mut Completions,
     ctx: &CompletionContext<'_>,
-    switch_scrutinee: Option<&Ty>,
-) -> ExprScope {
+    scrutinee: &Ty,
+) -> bool {
     let db = ctx.db;
-
-    // `case` 标签里优先给出枚举常量
-    if let Some(class) = switch_scrutinee.and_then(|ty| ty.as_class()) {
-        if class_data(db, class).is_some_and(|d| d.kind == hir::ClassKind::Enum) {
-            for field in all_fields(db, &Ty::class(class)) {
-                let is_constant = class_data(db, field.id.class)
-                    .and_then(|d| {
-                        d.fields
-                            .get(field.id.idx as usize)
-                            .map(|f| f.is_enum_constant())
-                    })
-                    .unwrap_or(false);
-                if is_constant {
-                    acc.add_field(ctx, &field, score::ENUM_CASE);
-                }
-            }
+    let Some(class) = scrutinee.as_class() else {
+        return false;
+    };
+    if !class_data(db, class).is_some_and(|d| d.kind == hir::ClassKind::Enum) {
+        return false;
+    }
+    for field in all_fields(db, &Ty::class(class)) {
+        let is_constant = class_data(db, field.id.class)
+            .and_then(|d| {
+                d.fields
+                    .get(field.id.idx as usize)
+                    .map(|f| f.is_enum_constant())
+            })
+            .unwrap_or(false);
+        if is_constant {
+            acc.add_field(ctx, &field, score::ENUM_CASE);
         }
     }
+    true
+}
+
+/// 表达式 / 语句开头：局部符号、当前类及外层类的成员、静态 import、类型。
+pub(crate) fn complete_expr(acc: &mut Completions, ctx: &CompletionContext<'_>) -> ExprScope {
+    let db = ctx.db;
 
     // `T x = |`：正在声明的变量自己还不能用
     let declaring = ctx
@@ -1144,26 +1161,47 @@ pub(crate) fn complete_annotation_arg(
     } else {
         " = "
     };
-    for method in data.methods.iter().filter(|m| {
+    for (idx, method) in data.methods.iter().enumerate().filter(|(_, m)| {
         !m.is_constructor && !m.flags.is_static() && m.params.is_empty() && !used.contains(&m.name)
     }) {
         if !Completions::matches(ctx, &method.name) {
             continue;
         }
-        let item = crate::item::CompletionItem {
-            label: method.name.to_string(),
+        let ret = &hir::method_sig(
+            ctx.db,
+            hir::MethodId {
+                class: annotation,
+                idx: idx as u32,
+            },
+        )
+        .ret;
+        let deprecated = method.flags.is_deprecated();
+        let score = score::ANNOTATION_ELEMENT + if deprecated { score::DEPRECATED } else { 0 };
+        let item = |label: String, insert_text: String, score: i32| crate::item::CompletionItem {
+            label,
             kind: CompletionItemKind::Symbol(SymbolKind::Method),
             label_detail: None,
-            detail: None,
+            detail: (!ret.is_unknown()).then(|| ret.display(ctx.db).to_string()),
             lookup: method.name.to_string(),
-            insert_text: format!("{}{assign}", method.name),
+            insert_text,
             is_snippet: false,
             source_range: ctx.source_range,
             additional_edits: Vec::new(),
-            deprecated: method.flags.is_deprecated(),
-            score: score::ANNOTATION_ELEMENT,
+            deprecated,
+            score,
             resolve: None,
         };
-        acc.add(item);
+        acc.add(item(
+            method.name.to_string(),
+            format!("{}{assign}", method.name),
+            score,
+        ));
+        // boolean 元素多半就是写 `= true` / `= false`，直接给出整句（改已有名字时不给）
+        if !assign.is_empty() && *ret == Ty::Primitive(hir::PrimitiveType::Boolean) {
+            for value in ["true", "false"] {
+                let text = format!("{} = {value}", method.name);
+                acc.add(item(text.clone(), text, score - 1));
+            }
+        }
     }
 }
