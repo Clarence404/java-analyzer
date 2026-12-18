@@ -254,6 +254,9 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) annotation_elements: Option<Vec<SmolStr>>,
     /// `@Foo|` 所在的位置（被注解的是什么），用来按 `@Target` 筛选注解
     pub(crate) annotation_site: Option<AnnotationSite>,
+    /// 类体里单独一个注解 `@Over|`（后面还没有声明）时 `@` 的位置：覆写 / getter / setter 的整段代码
+    /// 可以从这里替换掉已经写的注解
+    pub(crate) member_annotation: Option<TextSize>,
     /// 假树里光标外层各个 lambda 的形参名（由内到外）
     pub(crate) lambda_params: Vec<SmolStr>,
     /// 当前文件里每个标识符出现的次数（不算注释和字符串）
@@ -472,6 +475,7 @@ impl<'a> CompletionContext<'a> {
             initializer_class: None,
             annotation_elements: None,
             annotation_site: None,
+            member_annotation: None,
             lambda_params: Vec::new(),
             usage,
             indent,
@@ -851,6 +855,9 @@ impl<'a> CompletionContext<'a> {
                     SyntaxKind::PACKAGE_DECL => Some(ContextKind::Package { qualifier }),
                     SyntaxKind::ANNOTATION => {
                         self.annotation_site = annotation_site(&owner);
+                        if qualifier.is_empty() {
+                            self.member_annotation = lone_member_annotation(&owner);
+                        }
                         // 已经写好的参数（`@Foo|(name = "x")`）：只有带这些元素的注解才合适
                         self.annotation_elements = ast::Annotation::cast(owner)
                             .and_then(|a| a.arg_list())
@@ -1809,6 +1816,22 @@ fn decl_header_keywords(root: &SyntaxNode, start: TextSize) -> Option<Vec<&'stat
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// 类体里单独写的一个注解（`class A { @Over| }`，后面还没有声明，解析成 `ERROR` 里的修饰符表）：
+/// 返回 `@` 的位置。注解写在已有的声明前面（`@Over| void f() {}`）时返回 `None`。
+fn lone_member_annotation(annotation: &SyntaxNode) -> Option<TextSize> {
+    let modifiers = annotation.parent()?;
+    let error = modifiers.parent()?;
+    if modifiers.kind() != SyntaxKind::MODIFIER_LIST
+        || error.kind() != SyntaxKind::ERROR
+        || error.parent()?.kind() != SyntaxKind::CLASS_BODY
+        || modifiers.children().count() != 1
+        || error.children().count() != 1
+    {
+        return None;
+    }
+    Some(annotation.text_range().start())
 }
 
 #[cfg(test)]
